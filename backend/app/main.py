@@ -7,7 +7,7 @@ import logging
 
 from app.config import get_settings
 from app.routers import auth, prospects, audits, outreach
-from app.routers.webhooks import sendgrid, meta, calendly, phantombuster
+from app.routers.webhooks import sendgrid, meta, calendly
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -17,9 +17,9 @@ scheduler = AsyncIOScheduler()
 
 
 def setup_scheduler():
-    """Register all background automation jobs with APScheduler."""
+    """Register all background jobs."""
 
-    # Phase 1: Discovery — runs nightly at 2am
+    # Phase 1 — Prospect discovery, runs nightly at 2am
     from app.services.phase1_discovery.discovery_job import run_discovery_job
     scheduler.add_job(
         run_discovery_job,
@@ -29,38 +29,45 @@ def setup_scheduler():
         replace_existing=True,
     )
 
-    # Phase 2: Audit — runs every 2 hours
+    # Phase 2 — Content audit, runs every hour at :30
     from app.services.phase2_audit.audit_job import run_audit_job
     scheduler.add_job(
         run_audit_job,
-        CronTrigger(minute=30),  # Every hour at :30
+        CronTrigger(minute=30),
         id="audit_job",
-        name="Content Audit Job",
+        name="Content Audit",
         replace_existing=True,
     )
 
-    # Phase 3: Outreach — runs every hour
+    # Phase 3 — Outreach sending, runs every hour at :00
     from app.services.phase3_outreach.outreach_job import run_outreach_job
     scheduler.add_job(
         run_outreach_job,
-        CronTrigger(minute=0),  # Every hour at :00
+        CronTrigger(minute=0),
         id="outreach_job",
-        name="Outreach Sending Job",
+        name="Outreach Sending",
+        replace_existing=True,
+    )
+
+    # Daily digest email — sends at 7pm every day
+    from app.services.phase5_booking.twilio_notifier import send_daily_digest
+    scheduler.add_job(
+        send_daily_digest,
+        CronTrigger(hour=19, minute=0),
+        id="daily_digest",
+        name="Daily Pipeline Digest",
         replace_existing=True,
     )
 
     scheduler.start()
-    logger.info("Scheduler started with all automation jobs")
+    logger.info("Scheduler started — discovery / audit / outreach / daily digest")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     setup_scheduler()
     yield
-    # Shutdown
     scheduler.shutdown()
-    logger.info("Scheduler stopped")
 
 
 app = FastAPI(
@@ -70,7 +77,6 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url, "http://localhost:5173"],
@@ -79,15 +85,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Routers
+# API routes
 app.include_router(auth.router, prefix="/api")
 app.include_router(prospects.router, prefix="/api")
 app.include_router(audits.router, prefix="/api")
 app.include_router(outreach.router, prefix="/api")
+
+# Webhook routes
 app.include_router(sendgrid.router, prefix="/api")
 app.include_router(meta.router, prefix="/api")
 app.include_router(calendly.router, prefix="/api")
-app.include_router(phantombuster.router, prefix="/api")
 
 
 @app.get("/health")
@@ -97,9 +104,10 @@ async def health():
 
 @app.post("/api/admin/jobs/trigger/{job_id}")
 async def trigger_job(job_id: str):
-    """Manually trigger a background job (dev/ops use)."""
+    """Manually trigger any scheduled job."""
+    import datetime
     job = scheduler.get_job(job_id)
     if not job:
-        return {"error": f"Job '{job_id}' not found"}
-    job.modify(next_run_time=__import__("datetime").datetime.now())
+        return {"error": f"Job '{job_id}' not found. Available: discovery_job, audit_job, outreach_job, daily_digest"}
+    job.modify(next_run_time=datetime.datetime.now())
     return {"message": f"Job '{job_id}' triggered"}

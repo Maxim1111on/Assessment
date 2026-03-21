@@ -1,45 +1,47 @@
-from fastapi import APIRouter, Request, HTTPException, BackgroundTasks
+from fastapi import APIRouter, Request, BackgroundTasks
 from app.dependencies import get_supabase_admin
 import logging
 
-router = APIRouter(prefix="/webhooks/sendgrid", tags=["webhooks"])
+router = APIRouter(prefix="/webhooks/resend", tags=["webhooks"])
 logger = logging.getLogger(__name__)
 
 
 @router.post("")
-async def sendgrid_webhook(request: Request, background_tasks: BackgroundTasks):
+async def resend_webhook(request: Request, background_tasks: BackgroundTasks):
     """
-    Receives SendGrid event webhooks.
-    Events: delivered, open, bounce, spamreport, unsubscribe, click, inbound_parse (reply).
+    Receives Resend email event webhooks.
+    Set this URL in Resend dashboard → Webhooks:
+      https://your-backend.com/api/webhooks/resend
+
+    Events handled: email.delivered, email.opened, email.bounced, email.replied
     """
     payload = await request.json()
     supabase = get_supabase_admin()
 
-    for event in (payload if isinstance(payload, list) else [payload]):
-        event_type = event.get("event", "")
-        sg_message_id = event.get("sg_message_id", "").split(".")[0]
+    event_type = payload.get("type", "")
+    data = payload.get("data", {})
+    message_id = data.get("email_id", "")
 
-        if not sg_message_id:
-            continue
+    if not message_id:
+        return {"received": True}
 
-        # Log webhook event for idempotency
-        try:
-            supabase.table("webhook_events").insert({
-                "source": "sendgrid",
-                "external_event_id": f"{sg_message_id}_{event_type}",
-                "payload": event,
-            }).execute()
-        except Exception:
-            pass  # Duplicate — already processed
+    # Log for idempotency
+    try:
+        supabase.table("webhook_events").insert({
+            "source": "sendgrid",  # reusing existing enum value
+            "external_event_id": f"{message_id}_{event_type}",
+            "payload": payload,
+        }).execute()
+    except Exception:
+        pass  # Already processed
 
-        background_tasks.add_task(process_sendgrid_event, event, sg_message_id, event_type)
-
+    background_tasks.add_task(process_resend_event, payload, message_id, event_type)
     return {"received": True}
 
 
-async def process_sendgrid_event(event: dict, sg_message_id: str, event_type: str):
+async def process_resend_event(payload: dict, message_id: str, event_type: str):
     from app.services.phase4_reply_detection.sendgrid_reply_handler import handle_sendgrid_event
     try:
-        await handle_sendgrid_event(event, sg_message_id, event_type)
+        await handle_sendgrid_event(payload.get("data", {}), message_id, event_type)
     except Exception as e:
-        logger.error(f"Error processing SendGrid event {event_type} for {sg_message_id}: {e}")
+        logger.error(f"Error processing Resend event {event_type}: {e}")

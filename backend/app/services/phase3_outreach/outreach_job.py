@@ -1,11 +1,16 @@
 """
 Phase 3 — Outreach Generation & Sending
-Claude writes 3 versions of outreach. Email sends via SendGrid.
-LinkedIn queues via Phantombuster. Instagram DM stored for manual paste.
+
+Two channels only:
+  1. Email  — auto-sends via Resend (free, 3000/month)
+  2. Instagram DM — Claude writes the copy, stored as a one-click copy-paste on the card
+
+No LinkedIn. No Phantombuster. No paid tools.
 """
 import logging
 import json
 import anthropic
+import resend
 from app.dependencies import get_supabase_admin
 from app.config import get_settings
 
@@ -14,7 +19,8 @@ settings = get_settings()
 
 OUTREACH_PROMPT = """You are an expert copywriter specialising in cold outreach for coaches and consultants.
 
-Write three highly personalised outreach messages for this prospect. Use the audit insight as the opening hook — it must feel like you actually studied their content, not generic.
+Write two highly personalised outreach messages for this prospect.
+Use the audit insight as the opening hook — it must feel like you actually studied their content.
 
 Prospect:
 - Name: {name}
@@ -30,34 +36,28 @@ Top weakness identified:
 "{top_weakness}"
 
 Our offer:
-We help coaches and consultants get more booked calls through their social media presence. We identify exactly what's missing in their content and online presence, fix it, and handle the entire client acquisition system. Book a free strategy call: {calendly_link}
+We help coaches and consultants get more booked calls through their content and online presence.
+Book a free strategy call: {booking_link}
 
-Write three versions. Return EXACT JSON:
+Return EXACT JSON with no extra text:
 {{
   "email": {{
-    "subject": "<compelling email subject line>",
-    "body": "<email body — 3-4 short paragraphs, ends with soft CTA to book a call, include the Calendly link naturally>"
+    "subject": "<compelling subject line, under 50 characters>",
+    "body": "<3-4 short paragraphs, ends with the booking link naturally embedded, 150-200 words total>"
   }},
   "instagram_dm": {{
-    "body": "<Instagram DM — 3-5 sentences max, conversational tone, reference their content specifically, ends with question or soft CTA>"
-  }},
-  "linkedin": {{
-    "body": "<LinkedIn message — professional but warm, 2-3 short paragraphs, mention the insight, invite to connect or book call>"
+    "body": "<3-5 sentences, conversational, references their specific content, soft CTA at end, 60-80 words>"
   }}
 }}
 
 Rules:
-- Never use "I came across your profile" or "I noticed your content" — be MORE specific
-- Name the specific thing you observed (reference the one_line_insight directly)
-- Keep it human, not corporate
-- No bullet points in the messages
-- Email should be 150-200 words
-- DM should be 60-80 words
-- LinkedIn should be 100-130 words"""
+- Reference the one_line_insight directly and specifically — never be generic
+- Sound like a human, not a marketer
+- No bullet points inside the messages"""
 
 
 async def run_outreach_job():
-    """Run outreach for all prospects in 'audited' status."""
+    """Process all prospects in 'audited' status."""
     supabase = get_supabase_admin()
     prospects = (
         supabase.table("prospects")
@@ -76,21 +76,20 @@ async def run_outreach_job():
 
 async def send_outreach_for_prospect(
     prospect_id: str,
-    channel: str = "email",
+    channel: str = "all",
     custom_subject: str = None,
     custom_body: str = None,
 ):
-    """Generate and send outreach for a single prospect."""
+    """Generate and send outreach for one prospect."""
     supabase = get_supabase_admin()
 
     prospect = supabase.table("prospects").select("*").eq("id", prospect_id).single().execute()
     if not prospect.data:
         logger.error(f"Prospect {prospect_id} not found")
         return
-
     p = prospect.data
 
-    # Fetch audit
+    # Get the audit for this prospect
     audit = (
         supabase.table("audits")
         .select("*")
@@ -101,76 +100,82 @@ async def send_outreach_for_prospect(
     )
     audit_data = audit.data[0] if audit.data else {}
 
-    # Generate outreach copy
-    if not custom_body:
-        messages = await generate_outreach_messages(p, audit_data)
-    else:
+    # Generate copy with Claude (or use custom body if provided)
+    if custom_body:
         messages = {channel: {"body": custom_body, "subject": custom_subject}}
+    else:
+        messages = await generate_outreach_copy(p, audit_data)
 
-    # Send email via SendGrid
-    if "email" in messages and p.get("email"):
-        await send_email_outreach(p, messages["email"], supabase)
+    if not messages:
+        logger.error(f"Failed to generate outreach for {p['name']}")
+        return
 
-    # Store Instagram DM for manual send
-    if "instagram_dm" in messages:
-        await store_instagram_dm(p, messages["instagram_dm"], supabase)
+    # 1. Send email automatically via Resend
+    if p.get("email") and "email" in messages:
+        await send_email(p, messages["email"], supabase)
 
-    # Queue LinkedIn via Phantombuster
-    if "linkedin" in messages and p.get("linkedin_url"):
-        await queue_linkedin_outreach(p, messages["linkedin"], supabase)
+    # 2. Store Instagram DM copy for manual paste
+    if p.get("instagram_handle") and "instagram_dm" in messages:
+        supabase.table("outreach_messages").insert({
+            "prospect_id": p["id"],
+            "channel": "instagram_dm",
+            "status": "pending",
+            "body": messages["instagram_dm"]["body"],
+        }).execute()
+        logger.info(f"Instagram DM copy ready for @{p['instagram_handle']}")
 
-    # Advance to 'contacted'
+    # Advance card to Contacted
     supabase.table("prospects").update({
         "status": "contacted",
         "contacted_at": "now()",
         "last_action_at": "now()",
     }).eq("id", prospect_id).execute()
 
-    logger.info(f"Outreach complete for {p['name']}")
+    logger.info(f"Outreach done for {p['name']}")
 
 
-async def generate_outreach_messages(prospect: dict, audit: dict) -> dict:
-    """Use Claude to generate personalised outreach messages."""
-    prompt = OUTREACH_PROMPT.format(
-        name=prospect["name"],
-        business_name=prospect.get("business_name") or "your business",
-        niche=prospect.get("niche") or "coaching",
-        instagram_handle=prospect.get("instagram_handle") or "",
-        follower_count=prospect.get("follower_count") or 0,
-        one_line_insight=audit.get("one_line_insight") or "your unique coaching approach",
-        top_weakness=audit.get("top_weakness") or "content strategy gaps",
-        calendly_link=settings.calendly_link,
-    )
-
-    client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
-    response = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=2000,
-        messages=[{"role": "user", "content": prompt}],
-    )
-
-    content = response.content[0].text
-    from app.services.phase2_audit.audit_job import extract_json
-    return extract_json(content)
-
-
-async def send_email_outreach(prospect: dict, email_data: dict, supabase):
-    """Send email via SendGrid and store in outreach_messages."""
-    import sendgrid
-    from sendgrid.helpers.mail import Mail
-
-    sg = sendgrid.SendGridAPIClient(api_key=settings.sendgrid_api_key)
-
-    message = Mail(
-        from_email=(settings.sendgrid_from_email, settings.sendgrid_from_name),
-        to_emails=prospect["email"],
-        subject=email_data.get("subject", "Quick thought on your content"),
-        plain_text_content=email_data.get("body", ""),
-    )
-
+async def generate_outreach_copy(prospect: dict, audit: dict) -> dict:
+    """Ask Claude to write the outreach messages."""
     try:
-        response = sg.send(message)
-        sg_message_id = response.headers.get("X-Message-Id", "")
+        prompt = OUTREACH_PROMPT.format(
+            name=prospect["name"],
+            business_name=prospect.get("business_name") or "your business",
+            niche=prospect.get("niche") or "coaching",
+            instagram_handle=prospect.get("instagram_handle") or "",
+            follower_count=prospect.get("follower_count") or 0,
+            one_line_insight=audit.get("one_line_insight") or "your approach to content",
+            top_weakness=audit.get("top_weakness") or "content consistency",
+            booking_link=settings.booking_link,
+        )
+
+        client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
+        response = client.messages.create(
+            model="claude-sonnet-4-5",
+            max_tokens=1500,
+            messages=[{"role": "user", "content": prompt}],
+        )
+
+        text = response.content[0].text
+        # Extract the JSON block
+        import re
+        match = re.search(r'\{.*\}', text, re.DOTALL)
+        if match:
+            return json.loads(match.group())
+    except Exception as e:
+        logger.error(f"Claude outreach generation failed: {e}")
+    return {}
+
+
+async def send_email(prospect: dict, email_data: dict, supabase):
+    """Send cold email via Resend."""
+    resend.api_key = settings.resend_api_key
+    try:
+        response = resend.Emails.send({
+            "from": settings.email_from,
+            "to": [prospect["email"]],
+            "subject": email_data.get("subject", "Quick thought on your content"),
+            "text": email_data.get("body", ""),
+        })
 
         supabase.table("outreach_messages").insert({
             "prospect_id": prospect["id"],
@@ -178,63 +183,17 @@ async def send_email_outreach(prospect: dict, email_data: dict, supabase):
             "status": "sent",
             "subject": email_data.get("subject"),
             "body": email_data.get("body"),
-            "sendgrid_message_id": sg_message_id,
+            "sendgrid_message_id": response.get("id", ""),
         }).execute()
 
         logger.info(f"Email sent to {prospect['email']}")
 
     except Exception as e:
-        logger.error(f"Email send failed for {prospect['id']}: {e}")
+        logger.error(f"Email failed for {prospect['name']}: {e}")
         supabase.table("outreach_messages").insert({
             "prospect_id": prospect["id"],
             "channel": "email",
             "status": "failed",
             "subject": email_data.get("subject"),
             "body": email_data.get("body"),
-        }).execute()
-
-
-async def store_instagram_dm(prospect: dict, dm_data: dict, supabase):
-    """Store Instagram DM copy (user pastes manually due to Meta API cold outreach limits)."""
-    supabase.table("outreach_messages").insert({
-        "prospect_id": prospect["id"],
-        "channel": "instagram_dm",
-        "status": "pending",
-        "body": dm_data.get("body", ""),
-    }).execute()
-    logger.info(f"Instagram DM copy stored for @{prospect.get('instagram_handle')}")
-
-
-async def queue_linkedin_outreach(prospect: dict, linkedin_data: dict, supabase):
-    """Queue LinkedIn message via Phantombuster."""
-    import httpx
-
-    try:
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                "https://api.phantombuster.com/api/v2/agents/launch",
-                headers={"X-Phantombuster-Key": settings.phantombuster_api_key},
-                json={
-                    "id": settings.phantombuster_agent_id_max,
-                    "argument": {
-                        "profileUrl": prospect.get("linkedin_url"),
-                        "message": linkedin_data.get("body"),
-                    },
-                },
-            )
-
-        supabase.table("outreach_messages").insert({
-            "prospect_id": prospect["id"],
-            "channel": "linkedin",
-            "status": "sent",
-            "body": linkedin_data.get("body", ""),
-        }).execute()
-
-    except Exception as e:
-        logger.error(f"Phantombuster queue failed for {prospect['id']}: {e}")
-        supabase.table("outreach_messages").insert({
-            "prospect_id": prospect["id"],
-            "channel": "linkedin",
-            "status": "pending",
-            "body": linkedin_data.get("body", ""),
         }).execute()

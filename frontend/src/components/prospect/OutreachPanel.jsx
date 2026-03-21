@@ -26,25 +26,12 @@ export default function OutreachPanel({ prospect }) {
     }
   }
 
-  async function handleSendEmail() {
+  async function handleGenerateAll() {
     setSending(true)
     try {
-      await apiClient.post(`/api/outreach/send/${prospect.id}`, { channel: 'email' })
-      toast.success('Email queued for sending')
-      setTimeout(fetchHistory, 2000)
-    } catch {
-      toast.error('Failed to send email')
-    } finally {
-      setSending(false)
-    }
-  }
-
-  async function handleGenerateOutreach() {
-    setSending(true)
-    try {
-      await apiClient.post(`/api/outreach/send/${prospect.id}`, { channel: 'instagram_dm' })
-      toast.success('Outreach generated')
-      setTimeout(fetchHistory, 2000)
+      await apiClient.post(`/api/outreach/send/${prospect.id}`, { channel: 'all' })
+      toast.success('Outreach generated — email sent, DM copy ready')
+      setTimeout(fetchHistory, 2500)
     } catch {
       toast.error('Failed to generate outreach')
     } finally {
@@ -55,7 +42,7 @@ export default function OutreachPanel({ prospect }) {
   function copyToClipboard(text, id) {
     navigator.clipboard.writeText(text)
     setCopiedId(id)
-    toast.success('Copied!')
+    toast.success('Copied to clipboard!')
     setTimeout(() => setCopiedId(null), 2000)
   }
 
@@ -67,76 +54,98 @@ export default function OutreachPanel({ prospect }) {
     )
   }
 
-  const instagramDMs = messages.filter((m) => m.channel === 'instagram_dm' && m.status === 'pending')
+  const emailMessages = messages.filter((m) => m.channel === 'email')
+  const instagramDMs = messages.filter((m) => m.channel === 'instagram_dm')
+  const hasOutreach = messages.length > 0
 
   return (
     <div className="p-5 space-y-5">
-      {/* Actions */}
-      <div className="flex gap-2">
-        {prospect.email && (
-          <button
-            onClick={handleSendEmail}
-            disabled={sending}
-            className="flex-1 py-2 px-3 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors"
-          >
-            Send Email
-          </button>
-        )}
-        <button
-          onClick={handleGenerateOutreach}
-          disabled={sending}
-          className="flex-1 py-2 px-3 border border-slate-200 hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-sm font-medium rounded-lg transition-colors"
-        >
-          Generate DM Copy
-        </button>
-      </div>
 
-      {/* Instagram DM copy to paste */}
-      {instagramDMs.map((dm) => (
+      {/* Generate button */}
+      {!hasOutreach && (
+        <div className="text-center py-4">
+          <p className="text-sm text-slate-500 mb-4">
+            Claude will write a personalised email and Instagram DM using the content audit.
+            The email sends automatically. The DM copy is ready to paste.
+          </p>
+          <button
+            onClick={handleGenerateAll}
+            disabled={sending}
+            className="px-5 py-2.5 bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors"
+          >
+            {sending ? 'Generating...' : 'Generate & Send Outreach'}
+          </button>
+        </div>
+      )}
+
+      {/* Instagram DM copy-paste block */}
+      {instagramDMs.filter((m) => m.status === 'pending').map((dm) => (
         <div key={dm.id} className="bg-pink-50 border border-pink-200 rounded-lg p-4">
           <div className="flex items-center justify-between mb-2">
-            <span className="text-xs font-semibold text-pink-600">Instagram DM — Copy & Paste</span>
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-semibold text-pink-600">Instagram DM</span>
+              <span className="text-xs text-pink-400">— copy and paste manually</span>
+            </div>
             <button
               onClick={() => copyToClipboard(dm.body, dm.id)}
-              className="text-xs text-pink-600 hover:text-pink-700 font-medium"
+              className="text-xs font-medium px-2.5 py-1 bg-pink-600 hover:bg-pink-700 text-white rounded-md transition-colors"
             >
               {copiedId === dm.id ? 'Copied!' : 'Copy'}
             </button>
           </div>
-          <p className="text-sm text-slate-700 whitespace-pre-wrap">{dm.body}</p>
+          <p className="text-sm text-slate-700 whitespace-pre-wrap leading-relaxed">{dm.body}</p>
+          {prospect.instagram_url && (
+            <a
+              href={prospect.instagram_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 mt-3 text-xs text-pink-600 hover:underline"
+            >
+              Open @{prospect.instagram_handle} on Instagram →
+            </a>
+          )}
         </div>
       ))}
 
-      {/* Message history */}
-      {messages.length === 0 ? (
-        <div className="text-center py-6">
-          <p className="text-sm text-slate-500">No outreach sent yet</p>
-        </div>
-      ) : (
+      {/* Email history */}
+      {emailMessages.length > 0 && (
         <div>
-          <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">History</h3>
-          <div className="space-y-3">
-            {messages.filter((m) => m.status !== 'pending').map((msg) => (
-              <MessageItem key={msg.id} message={msg} />
+          <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">Emails</h3>
+          <div className="space-y-2">
+            {emailMessages.map((msg) => (
+              <MessageItem key={msg.id} message={msg} onCopy={copyToClipboard} copiedId={copiedId} />
             ))}
           </div>
         </div>
+      )}
+
+      {/* Regenerate button if outreach already exists */}
+      {hasOutreach && (
+        <button
+          onClick={handleGenerateAll}
+          disabled={sending}
+          className="w-full py-2 border border-slate-200 text-slate-500 hover:bg-slate-50 disabled:opacity-50 text-sm rounded-lg transition-colors"
+        >
+          {sending ? 'Generating...' : 'Regenerate Outreach'}
+        </button>
       )}
     </div>
   )
 }
 
-function MessageItem({ message }) {
+function MessageItem({ message, onCopy, copiedId }) {
   const [expanded, setExpanded] = useState(false)
   const badge = CHANNEL_BADGES[message.channel]
-  const statusColor = {
-    sent: 'text-blue-600',
-    delivered: 'text-green-600',
+
+  const statusColors = {
+    sent: 'text-blue-500',
+    delivered: 'text-green-500',
     opened: 'text-purple-600',
-    replied: 'text-green-700 font-medium',
+    replied: 'text-green-700 font-semibold',
     bounced: 'text-red-500',
     failed: 'text-red-500',
-  }[message.status] || 'text-slate-500'
+    pending: 'text-slate-400',
+  }
 
   return (
     <div className="border border-slate-200 rounded-lg overflow-hidden">
@@ -144,19 +153,18 @@ function MessageItem({ message }) {
         onClick={() => setExpanded(!expanded)}
         className="w-full flex items-center justify-between p-3 hover:bg-slate-50 transition-colors text-left"
       >
-        <div className="flex items-center gap-2">
-          <span className={`text-xs px-1.5 py-0.5 rounded border font-medium ${badge?.color}`}>
+        <div className="flex items-center gap-2 min-w-0">
+          <span className={`text-xs px-1.5 py-0.5 rounded border font-medium flex-shrink-0 ${badge?.color}`}>
             {badge?.label}
           </span>
-          {message.subject && (
-            <span className="text-sm text-slate-700 truncate max-w-48">{message.subject}</span>
-          )}
-          {!message.subject && (
-            <span className="text-sm text-slate-500 truncate max-w-48">{message.body.slice(0, 50)}...</span>
-          )}
+          <span className="text-sm text-slate-600 truncate">
+            {message.subject || message.body?.slice(0, 50) + '...'}
+          </span>
         </div>
-        <div className="flex items-center gap-2 flex-shrink-0">
-          <span className={`text-xs ${statusColor}`}>{message.status}</span>
+        <div className="flex items-center gap-2 flex-shrink-0 ml-2">
+          <span className={`text-xs ${statusColors[message.status] || 'text-slate-400'}`}>
+            {message.status}
+          </span>
           <svg
             className={`w-4 h-4 text-slate-400 transition-transform ${expanded ? 'rotate-180' : ''}`}
             fill="none" viewBox="0 0 24 24" stroke="currentColor"
@@ -167,20 +175,29 @@ function MessageItem({ message }) {
       </button>
 
       {expanded && (
-        <div className="p-3 border-t border-slate-200 bg-slate-50 space-y-3">
-          <p className="text-sm text-slate-700 whitespace-pre-wrap">{message.body}</p>
+        <div className="p-3 border-t border-slate-100 bg-slate-50 space-y-3">
+          <div className="flex justify-end">
+            <button
+              onClick={() => onCopy(message.body, message.id + '_body')}
+              className="text-xs text-slate-500 hover:text-slate-700"
+            >
+              {copiedId === message.id + '_body' ? 'Copied!' : 'Copy text'}
+            </button>
+          </div>
+          <p className="text-sm text-slate-700 whitespace-pre-wrap leading-relaxed">{message.body}</p>
 
+          {/* Reply thread */}
           {message.reply_text && (
             <div className="bg-white border border-slate-200 rounded-lg p-3">
-              <div className="flex items-center gap-2 mb-1">
+              <div className="flex items-center gap-2 mb-1.5">
                 <span className="text-xs font-semibold text-slate-500">Their reply</span>
                 {message.reply_sentiment && (
-                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${SENTIMENT_COLORS[message.reply_sentiment]}`}>
+                  <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${SENTIMENT_COLORS[message.reply_sentiment] || ''}`}>
                     {message.reply_sentiment}
                   </span>
                 )}
               </div>
-              <p className="text-sm text-slate-700">{message.reply_text}</p>
+              <p className="text-sm text-slate-700 italic">"{message.reply_text}"</p>
             </div>
           )}
 
