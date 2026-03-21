@@ -1,7 +1,11 @@
 """
-Phase 4 — Email Reply Detection
-Resend forwards inbound replies to this webhook.
-Claude classifies the sentiment, then auto-sends a follow-up with the booking link.
+Phase 4 — Reply Detection & Response
+
+When a prospect replies to email 1:
+  - warm / hot  → generate their competitor analysis → send email 2 with the analysis + booking link
+  - not_interested → archive the card gracefully
+
+Claude Haiku classifies sentiment (cheapest model, ~$0.0001 per reply).
 """
 import logging
 import anthropic
@@ -12,36 +16,27 @@ from app.config import get_settings
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
-SENTIMENT_PROMPT = """Classify this reply from a prospect into ONE of these three categories:
-- warm: Interested, asking questions, open to learning more
-- hot: Ready to book, asking for the link, very positive response
-- not_interested: No thanks, unsubscribe, wrong fit, or negative
+SENTIMENT_PROMPT = """Classify this reply into ONE category:
+- warm: curious, interested, asking questions, said yes to the offer
+- hot: very enthusiastic, wants to book, ready to move forward
+- not_interested: no thanks, unsubscribe, not relevant, negative
 
-Reply:
-"{reply_text}"
+Reply: "{reply_text}"
 
-Respond with ONLY one word: warm, hot, or not_interested"""
+Respond with ONLY one word."""
 
-FOLLOWUP_PROMPT = """Write a short, natural follow-up reply to this prospect.
+GRACEFUL_EXIT = """Write a 1-2 sentence gracious exit reply to someone who's not interested in our offer.
 
-Their reply: "{reply_text}"
-Sentiment: {sentiment}
 Their name: {name}
-Booking link: {booking_link}
 
-Rules:
-- warm or hot: acknowledge warmly, drop the booking link naturally, under 80 words
-- not_interested: friendly exit, leave door open, 1-2 sentences only
-- Sound like a real person replying, not a template
-
-Write only the message text, nothing else."""
+Rules: friendly, zero pressure, leave the door open if they change their mind.
+Write only the message."""
 
 
 async def handle_sendgrid_event(event: dict, message_id: str, event_type: str):
     """Handle an inbound event from Resend's webhook."""
     supabase = get_supabase_admin()
 
-    # Look up which outreach message this belongs to
     outreach = (
         supabase.table("outreach_messages")
         .select("*, prospects(*)")
@@ -50,7 +45,7 @@ async def handle_sendgrid_event(event: dict, message_id: str, event_type: str):
     )
 
     if not outreach.data:
-        logger.warning(f"No outreach message found for ID: {message_id}")
+        logger.warning(f"No message found for ID: {message_id}")
         return
 
     message = outreach.data[0]
@@ -69,19 +64,19 @@ async def handle_sendgrid_event(event: dict, message_id: str, event_type: str):
         supabase.table("outreach_messages").update({"status": "bounced"}).eq("id", message["id"]).execute()
 
     elif event_type in ("email.replied", "inbound_parse"):
-        reply_text = event.get("text", event.get("plain_text", event.get("html", "")))
+        reply_text = event.get("text", event.get("plain_text", ""))
         await handle_reply(message, prospect, reply_text, supabase)
 
 
 async def handle_reply(message: dict, prospect: dict, reply_text: str, supabase):
-    """Classify the reply and send the right follow-up."""
+    """Classify and respond to a reply."""
     if not reply_text or not prospect.get("id"):
         return
 
     sentiment = await classify_sentiment(reply_text)
-    logger.info(f"Reply from {prospect.get('name')}: {sentiment}")
+    logger.info(f"Reply from {prospect.get('name')}: '{reply_text[:60]}...' → {sentiment}")
 
-    # Record the reply
+    # Record the reply on the message
     supabase.table("outreach_messages").update({
         "status": "replied",
         "reply_text": reply_text[:2000],
@@ -89,23 +84,28 @@ async def handle_reply(message: dict, prospect: dict, reply_text: str, supabase)
         "reply_received_at": "now()",
     }).eq("id", message["id"]).execute()
 
-    # Move card to Replied (or Archived if not interested)
-    new_status = "archived" if sentiment == "not_interested" else "replied"
+    if sentiment == "not_interested":
+        # Archive and send a graceful exit
+        supabase.table("prospects").update({
+            "status": "archived",
+            "last_action_at": "now()",
+        }).eq("id", prospect["id"]).execute()
+
+        await send_graceful_exit(prospect, message, supabase)
+        return
+
+    # warm or hot — move to Replied and send the competitor analysis
     supabase.table("prospects").update({
-        "status": new_status,
+        "status": "replied",
         "replied_at": "now()",
         "last_action_at": "now()",
     }).eq("id", prospect["id"]).execute()
 
-    if sentiment == "not_interested":
-        return
-
-    # Send follow-up for warm/hot replies
-    await send_followup(message, prospect, reply_text, sentiment, supabase)
+    await send_analysis_email(prospect, message, supabase)
 
 
 async def classify_sentiment(reply_text: str) -> str:
-    """Use Claude Haiku (cheapest model) to classify the reply."""
+    """Use Claude Haiku to classify the reply (cheapest model)."""
     try:
         client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
         response = client.messages.create(
@@ -120,30 +120,51 @@ async def classify_sentiment(reply_text: str) -> str:
         return "warm"
 
 
-async def send_followup(message: dict, prospect: dict, reply_text: str, sentiment: str, supabase):
-    """Write and send a follow-up email via Resend."""
+async def send_analysis_email(prospect: dict, original_message: dict, supabase):
+    """
+    Email 2 — generate the competitor analysis and send it.
+    This is the actual value delivery — the lead magnet.
+    """
+    from app.services.phase3_outreach.competitor_analysis import generate_competitor_analysis
+    from app.services.phase3_outreach.outreach_job import send_competitor_analysis_email
+
+    try:
+        # Generate the analysis (Apify scrape + Claude write-up)
+        analysis_text = await generate_competitor_analysis(prospect["id"])
+
+        if not analysis_text:
+            # Fallback: just send the booking link if analysis fails
+            analysis_text = (
+                f"I ran the competitor analysis for your niche — "
+                f"happy to walk you through the findings on a quick call.\n\n"
+                f"You can grab 20 minutes here: {settings.booking_link}"
+            )
+
+        await send_competitor_analysis_email(prospect["id"], analysis_text)
+        logger.info(f"Competitor analysis email sent to {prospect.get('name')}")
+
+    except Exception as e:
+        logger.error(f"Analysis email failed for {prospect.get('name')}: {e}")
+
+
+async def send_graceful_exit(prospect: dict, original_message: dict, supabase):
+    """Send a warm, no-pressure exit reply."""
     resend.api_key = settings.resend_api_key
     try:
-        # Write the follow-up with Claude
         client = anthropic.Anthropic(api_key=settings.anthropic_api_key)
         response = client.messages.create(
-            model="claude-sonnet-4-5",
-            max_tokens=300,
-            messages=[{"role": "user", "content": FOLLOWUP_PROMPT.format(
-                reply_text=reply_text[:500],
-                sentiment=sentiment,
-                name=prospect.get("name", ""),
-                booking_link=settings.booking_link,
-            )}],
+            model="claude-haiku-4-5-20251001",
+            max_tokens=100,
+            messages=[{"role": "user", "content": GRACEFUL_EXIT.format(name=prospect.get("name", ""))}],
         )
-        followup_body = response.content[0].text.strip()
+        body = response.content[0].text.strip()
+        subject = "Re: " + (original_message.get("subject") or "")
 
-        subject = "Re: " + (message.get("subject") or "Following up")
         send_response = resend.Emails.send({
             "from": settings.email_from,
             "to": [prospect.get("email")],
             "subject": subject,
-            "text": followup_body,
+            "text": body,
         })
 
         supabase.table("outreach_messages").insert({
@@ -151,12 +172,10 @@ async def send_followup(message: dict, prospect: dict, reply_text: str, sentimen
             "channel": "email",
             "status": "sent",
             "subject": subject,
-            "body": followup_body,
-            "sequence_step": message.get("sequence_step", 1) + 1,
+            "body": body,
+            "sequence_step": original_message.get("sequence_step", 1) + 1,
             "sendgrid_message_id": send_response.get("id", ""),
         }).execute()
 
-        logger.info(f"Follow-up sent to {prospect.get('name')}")
-
     except Exception as e:
-        logger.error(f"Follow-up failed for {prospect.get('name')}: {e}")
+        logger.error(f"Graceful exit failed: {e}")

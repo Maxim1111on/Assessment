@@ -16,6 +16,27 @@ settings = get_settings()
 scheduler = AsyncIOScheduler()
 
 
+async def run_followup_job():
+    """Send email 3 to any prospect who was contacted 4+ days ago with no reply."""
+    from app.dependencies import get_supabase_admin
+    from app.services.phase3_outreach.outreach_job import send_followup_email_3
+    from datetime import datetime, timezone, timedelta
+
+    supabase = get_supabase_admin()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=4)).isoformat()
+
+    # Prospects still in 'contacted' with no reply after 4 days
+    stale = (
+        supabase.table("prospects")
+        .select("id")
+        .eq("status", "contacted")
+        .lt("contacted_at", cutoff)
+        .execute()
+    )
+    for row in (stale.data or []):
+        await send_followup_email_3(row["id"])
+
+
 def setup_scheduler():
     """Register all background jobs."""
 
@@ -46,6 +67,15 @@ def setup_scheduler():
         CronTrigger(minute=0),
         id="outreach_job",
         name="Outreach Sending",
+        replace_existing=True,
+    )
+
+    # Phase 3b — Follow-up email 3 for non-replies (checks daily at noon)
+    scheduler.add_job(
+        run_followup_job,
+        CronTrigger(hour=12, minute=0),
+        id="followup_job",
+        name="4-Day Follow-up Check",
         replace_existing=True,
     )
 
