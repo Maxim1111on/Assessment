@@ -1,0 +1,57 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  body {
+    @apply bg-gray-50 text-slate-800 antialiased;
+    font-family: 'Inter', system-ui, sans-serif;
+  }
+}
+
+@layer utilities {
+  /* Custom scrollbar for kanban columns */
+  .kanban-scroll {
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+
+  .kanban-scroll::-webkit-scrollbar {
+    width: 4px;
+  }
+
+  .kanban-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .kanban-scroll::-webkit-scrollbar-thumb {
+    @apply bg-slate-200 rounded-full;
+  }
+
+  .kanban-scroll::-webkit-scrollbar-thumb:hover {
+    @apply bg-slate-300;
+  }
+
+  /* Slide-over animation */
+  .slide-enter {
+    transform: translateX(100%);
+  }
+
+  .slide-enter-active {
+    transform: translateX(0);
+    transition: transform 200ms ease-out;
+  }
+
+  .slide-exit {
+    transform: translateX(0);
+  }
+
+  .slide-exit-active {
+    transform: translateX(100%);
+    transition: transform 200ms ease-in;
+  }
+}
